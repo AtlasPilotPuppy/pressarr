@@ -51,6 +51,8 @@ from sqlalchemy.orm import selectinload
 from app.models.issue import Issue
 from app.models.magazine import Magazine
 from app.parser.magazine_parser import MONTH_NAMES, parse_magazine_filename
+from app.services.ai_rescue_service import MAX_RELEASES, issue_name, match_releases
+from app.services.edition import ENGLISH, edition_of, sibling_publication
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +100,8 @@ class ScoredCandidate:
     # Every month the release name covers ("January-February 2027" -> (1, 2)).
     parsed_months: tuple[int, ...] = ()
     parsed_title: str | None = None
+    # Edition preference (see services/edition.py); None = not ranked.
+    edition_rank: int | None = None
 
     python_score: float = 0.0
 
@@ -109,6 +113,8 @@ class ScoredCandidate:
     ai_confidence: float | None = None
     ai_reason: str | None = None
     ai_batch_index: int | None = None
+    # The date filter dropped it and the model brought it back.
+    ai_rescued: bool = False
 
     final_score: float = 0.0
     is_winner: bool = False
@@ -436,7 +442,7 @@ async def _apply_ai_ranker(
             _months_en = ["january","february","march","april","may","june",
                           "july","august","september","october","november","december"]
             y, m = issue.year, issue.month
-            d = issue.day
+            d = None if _is_coarse_frequency(magazine.frequency) else issue.day
             formats = []
             if d:
                 formats.extend([
@@ -463,13 +469,14 @@ async def _apply_ai_ranker(
         magazine_id=magazine.id,
         pattern_id=None,
         magazine_title_hint=magazine.title,
-        issue_hint=_issue_label(issue),
+        issue_hint=_prompt_issue(magazine, issue),
         issue_id=issue.id,
         magazine_context=mag_context,
     )
 
     per_candidate: dict[int, dict] = {}
-    picked = result.final_pick_index
+    # ai_wins falls back to the scorer's top when the model rejects everything: not a pick.
+    picked = result.final_pick_index if result.ai_picked_index is not None else None
     scorer_top = result.scorer_top_index
     confidence = result.confidence
     reason = result.reason
@@ -624,6 +631,51 @@ def _candidate_matches_issue(
     return False
 
 
+def _contradicts_issue(cand: "ScoredCandidate", issue: Issue) -> bool:
+    """A release naming another year, month or number is never rescued."""
+    if issue.number is not None and cand.parsed_number is not None:
+        return cand.parsed_number != issue.number
+    years = set(re.findall(r"(?<!\d)20\d{2}(?!\d)", cand.title))
+    if issue.year and years and str(issue.year) not in years:
+        return True
+    months = set(_release_months(cand.title)) | set(cand.parsed_months)
+    if cand.parsed_month:
+        months.add(cand.parsed_month)
+    return bool(issue.month and months and issue.month not in months)
+
+
+def _prompt_issue(magazine: Magazine, issue: Issue) -> str:
+    """The wanted issue as told to the model: no day for monthly or coarser magazines."""
+    day = None if _is_coarse_frequency(magazine.frequency) else issue.day
+    return issue_name(issue.year, issue.month, day, issue.number)
+
+
+async def _ai_rescue(
+    dropped: list["ScoredCandidate"], magazine: Magazine, issue: Issue, config
+) -> list["ScoredCandidate"]:
+    """Return the date-filter rejects the model recognises as this issue."""
+    pool = [c for c in dropped if not _contradicts_issue(c, issue)]
+    pool.sort(key=lambda c: c.python_score, reverse=True)
+    pool = pool[:MAX_RELEASES]
+    if not pool:
+        return []
+    accepted = await match_releases(
+        config,
+        magazine.title,
+        _prompt_issue(magazine, issue),
+        [c.title for c in pool],
+    )
+    rescued = []
+    for index, (confidence, reason) in accepted.items():
+        cand = pool[index]
+        cand.ai_rescued = True
+        cand.ai_confidence = confidence
+        cand.ai_reason = f"AI-matched: {reason}"
+        cand.dropped_reason = None
+        rescued.append(cand)
+    return rescued
+
+
 def _composite_score(
     python_score: float,
     ai_verdict: str,
@@ -658,6 +710,17 @@ def _composite_score(
         return python_score
     # ai_advisory (défaut) et tout mode inconnu → passthrough python
     return python_score
+
+
+def _winner_key(c: "ScoredCandidate", min_score: float) -> tuple:
+    """Preferred edition, then a date-parsed match, a plausible one, Usenet, score."""
+    return (
+        c.edition_rank if c.edition_rank is not None else ENGLISH,
+        c.ai_rescued,
+        c.final_score < min_score,
+        (c.protocol or "").lower() != "usenet",
+        -c.final_score,
+    )
 
 
 async def run_wanted_search(
@@ -794,6 +857,11 @@ async def run_wanted_search(
     await _step("score", "Scoring", f"{len(raw_results)} résultats bruts")
     from app.services.search_service import _resolve_language
 
+    english_only = (
+        getattr(magazine, "language", None)
+        or getattr(config, "wanted_search_edition_language", "")
+    ) == "en"
+
     candidates: list[ScoredCandidate] = []
     for raw in raw_results:
         parsed = parse_magazine_filename(raw.title)
@@ -839,10 +907,18 @@ async def run_wanted_search(
             rules_reason=reason,
             is_blocklisted=blocked,
         )
+        if english_only:
+            rank, label = edition_of(raw.title, magazine.title)
+            sibling = sibling_publication(raw.title, magazine.title)
+            cand.edition_rank = rank
         if excluded:
             cand.dropped_reason = f"rule: {reason}"
         elif blocked:
             cand.dropped_reason = "blocklisted"
+        elif english_only and sibling:
+            cand.dropped_reason = f"different publication ({sibling})"
+        elif english_only and rank is None:
+            cand.dropped_reason = f"non-English edition ({label})"
         candidates.append(cand)
 
     total_raw = len(candidates)
@@ -954,7 +1030,22 @@ async def run_wanted_search(
         c.final_score = _composite_score(
             c.python_score, c.ai_verdict, c.ai_confidence, ai_mode_actual,
         )
-    ranker_pool.sort(key=lambda c: c.final_score, reverse=True)
+
+    if getattr(config, "ai_ranker_enabled", False):
+        dropped = [c for c in surviving if c.dropped_reason]
+        if dropped:
+            await _step("ai", "IA rescue", f"{len(dropped)} releases without a date match")
+            rescued = await _ai_rescue(dropped, magazine, issue, config)
+            for c in rescued:
+                c.ai_verdict = "picked"
+                c.final_score = _composite_score(
+                    c.python_score, c.ai_verdict, c.ai_confidence, "ai_wins",
+                )
+            if rescued:
+                ai_used = True
+                ranker_pool = ranker_pool + rescued
+    min_score = float(getattr(config, "wanted_search_min_python_score", 55.0))
+    ranker_pool.sort(key=lambda c: _winner_key(c, min_score))
     winner = ranker_pool[0] if ranker_pool else None
     if winner is not None:
         winner.is_winner = True
@@ -993,6 +1084,7 @@ async def run_wanted_search(
         ),
         auto_grab_eligible=(
             winner is not None
+            and not winner.ai_rescued
             and winner.final_score
             >= (
                 float(getattr(magazine, "auto_grab_threshold_override", None))
