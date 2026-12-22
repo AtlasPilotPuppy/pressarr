@@ -600,6 +600,35 @@ class TestSABnzbdClient:
         assert "API Key Incorrect" in message
 
     @pytest.mark.asyncio
+    async def test_failed_test_message_does_not_leak_the_api_key(self, client: SABnzbdClient):
+        """The 403 text echoes the request URL; the key must not reach the UI."""
+        client.api_key = "supersecretkey123"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.params.get("mode") == "version":
+                return httpx.Response(200, json={"version": "5.2.0"})
+            return httpx.Response(403)
+
+        client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        is_valid, message = await client.test_connection()
+        assert is_valid is False
+        assert "403" in message
+        assert "supersecretkey123" not in message
+
+    def test_httpx_request_log_is_redacted(self, caplog):
+        import logging
+
+        import app.download_clients.sabnzbd  # noqa: F401  (installs the filter)
+
+        with caplog.at_level(logging.INFO, logger="httpx"):
+            logging.getLogger("httpx").info(
+                'HTTP Request: %s %s "%s"', "GET",
+                "http://sabnzbd:8080/api?apikey=supersecretkey123&output=json", "HTTP/1.1 200 OK",
+            )
+        assert "supersecretkey123" not in caplog.text
+        assert "apikey=***" in caplog.text
+
+    @pytest.mark.asyncio
     async def test_redirect_on_both_paths_fails(self, client: SABnzbdClient):
         """A redirect must never be mistaken for a working API path."""
         def handler(request: httpx.Request) -> httpx.Response:

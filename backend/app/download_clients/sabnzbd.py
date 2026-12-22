@@ -1,10 +1,32 @@
 """SABnzbd download client via REST API."""
 
+import logging
+import re
 from pathlib import PurePosixPath
 
 import httpx
 
 from app.download_clients.base import DownloadClientBase, DownloadStatus
+
+
+_APIKEY_RE = re.compile(r"(apikey=)[^&\s\"']+", re.IGNORECASE)
+
+
+def redact_apikey(text: str) -> str:
+    """Blank the SABnzbd API key (a query parameter) in a URL or message."""
+    return _APIKEY_RE.sub(r"\1***", text)
+
+
+class _RedactApiKeyFilter(logging.Filter):
+    """httpx logs every request URL at INFO, and SABnzbd takes its key in the URL."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = redact_apikey(record.getMessage())
+        record.args = ()
+        return True
+
+
+logging.getLogger("httpx").addFilter(_RedactApiKeyFilter())
 
 
 class SABnzbdClient(DownloadClientBase):
@@ -150,7 +172,7 @@ class SABnzbdClient(DownloadClientBase):
             await self._call("queue", {"limit": 1})
             return True, f"Connected to SABnzbd {version}"
         except Exception as e:
-            return False, str(e)
+            return False, redact_apikey(str(e))
 
     async def _get_queue_raw(self) -> list[dict]:
         """Get active queue slots as raw dicts."""
