@@ -6,3 +6,7 @@ FROM sharkhunterr/pressarr@sha256:c625aef3cace5feeebb23c3637864edd4feee1947a8e48
 COPY backend/app/download_clients/sabnzbd.py /app/app/download_clients/sabnzbd.py
 COPY backend/app/api/v1/queue.py             /app/app/api/v1/queue.py
 COPY backend/app/services/download_service.py /app/app/services/download_service.py
+# Wanted-search coverage fix (monthly magazines match on year+month, month ranges, month-name queries, paged Prowlarr results)
+COPY backend/app/config.py                    /app/app/config.py
+COPY backend/app/indexers/prowlarr.py         /app/app/indexers/prowlarr.py
+COPY backend/app/services/wanted_search_service.py /app/app/services/wanted_search_service.py
