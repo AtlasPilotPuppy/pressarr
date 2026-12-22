@@ -138,10 +138,16 @@ class SABnzbdClient(DownloadClientBase):
                 return False
 
     async def test_connection(self) -> tuple[bool, str]:
-        """Test connection by getting server version."""
+        """Test connection: server version, then one call that needs the API key.
+
+        SABnzbd's `version` mode is open, so on its own it passes with a wrong
+        key and the first real grab then fails with 403. `queue` requires the
+        key, so a wrong key fails the test instead of the first download.
+        """
         try:
             data = await self._call("version")
             version = data.get("version", "unknown")
+            await self._call("queue", {"limit": 1})
             return True, f"Connected to SABnzbd {version}"
         except Exception as e:
             return False, str(e)

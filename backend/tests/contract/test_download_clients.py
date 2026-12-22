@@ -545,7 +545,9 @@ class TestSABnzbdClient:
 
         # The resolved path is kept: no second probe of /sabnzbd/api.
         await client.test_connection()
-        assert seen == ["/sabnzbd/api", "/api", "/api"]
+        # the classic path is probed once; after that the resolved path is kept
+        assert seen.count("/sabnzbd/api") == 1
+        assert set(seen[1:]) == {"/api"}
 
     @pytest.mark.asyncio
     async def test_keeps_classic_api_path(self, client: SABnzbdClient):
@@ -561,7 +563,7 @@ class TestSABnzbdClient:
         client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         is_valid, _ = await client.test_connection()
         assert is_valid is True
-        assert seen == ["/sabnzbd/api"]
+        assert set(seen) == {"/sabnzbd/api"}
 
     @pytest.mark.asyncio
     async def test_redirect_on_classic_path_falls_back_to_root_api(self, client: SABnzbdClient):
@@ -580,7 +582,22 @@ class TestSABnzbdClient:
         assert "5.1.3" in message
         assert client.base_url == "http://localhost:8080/api"
         await client.test_connection()
-        assert seen == ["/sabnzbd/api", "/api", "/api"]
+        # the classic path is probed once; after that the resolved path is kept
+        assert seen.count("/sabnzbd/api") == 1
+        assert set(seen[1:]) == {"/api"}
+
+    @pytest.mark.asyncio
+    async def test_wrong_api_key_fails_the_test(self, client: SABnzbdClient):
+        """`version` is open in SABnzbd; the connection test must also prove the key."""
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.params.get("mode") == "version":
+                return httpx.Response(200, json={"version": "5.2.0"})
+            return httpx.Response(200, json={"status": False, "error": "API Key Incorrect"})
+
+        client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        is_valid, message = await client.test_connection()
+        assert is_valid is False
+        assert "API Key Incorrect" in message
 
     @pytest.mark.asyncio
     async def test_redirect_on_both_paths_fails(self, client: SABnzbdClient):
