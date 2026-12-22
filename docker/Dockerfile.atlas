@@ -1,0 +1,8 @@
+# Atlas build: upstream sharkhunterr/pressarr v0.2.0 + the SABnzbd fix, layered on the EXACT upstream image (pinned by digest).
+# Why layered: a full source build drags in CPU PyTorch + OCR (~750 MiB, minutes); the patch is three Python files.
+# The frontend is NOT rebuilt (the UI form still stores the SAB key in "username"; the backend now accepts that, see queue.py).
+# Build: docker build -f docker/Dockerfile.atlas -t pressarr-atlas:<sha7> .
+FROM sharkhunterr/pressarr@sha256:c625aef3cace5feeebb23c3637864edd4feee1947a8e48629028d9cfa66abd56
+COPY backend/app/download_clients/sabnzbd.py /app/app/download_clients/sabnzbd.py
+COPY backend/app/api/v1/queue.py             /app/app/api/v1/queue.py
+COPY backend/app/services/download_service.py /app/app/services/download_service.py

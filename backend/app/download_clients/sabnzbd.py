@@ -1,5 +1,7 @@
 """SABnzbd download client via REST API."""
 
+from pathlib import PurePosixPath
+
 import httpx
 
 from app.download_clients.base import DownloadClientBase, DownloadStatus
@@ -7,6 +9,12 @@ from app.download_clients.base import DownloadClientBase, DownloadStatus
 
 class SABnzbdClient(DownloadClientBase):
     """Client for the SABnzbd REST API."""
+
+    # SABnzbd serves its API under its URL base: "/sabnzbd/api" with the
+    # classic "/sabnzbd" base, "/api" when the base is empty (the default
+    # of current installs, e.g. the linuxserver image). Try the classic
+    # path first and fall back once on a 404 or a redirect, then keep whichever answered.
+    API_PATHS = ("/sabnzbd/api", "/api")
 
     def __init__(
         self,
@@ -16,9 +24,38 @@ class SABnzbdClient(DownloadClientBase):
         use_ssl: bool = False,
     ):
         scheme = "https" if use_ssl else "http"
-        self.base_url = f"{scheme}://{host}:{port}/sabnzbd/api"
+        self._origin = f"{scheme}://{host}:{port}"
+        self.base_url = f"{self._origin}{self.API_PATHS[0]}"
+        self._path_resolved = False
         self.api_key = api_key
         self._client = httpx.AsyncClient(timeout=30.0)
+
+    # What SABnzbd answers on a path that is not its API. 404 on the classic
+    # layout, but SABnzbd 4/5 with an empty URL base redirects an unknown
+    # path (e.g. /sabnzbd/api) to "/" with a 302 (verified on 5.1.3). Both
+    # mean "wrong path", never "found".
+    _PATH_MISSING = frozenset({301, 302, 303, 307, 308, 404})
+
+    async def _get_api(self, params: dict) -> httpx.Response:
+        """GET the API, finding the right URL base on the first call."""
+        resp = await self._client.get(self.base_url, params=params)
+        if self._path_resolved:
+            return resp
+        if resp.status_code not in self._PATH_MISSING:
+            self._path_resolved = True
+            return resp
+        for path in self.API_PATHS:
+            candidate = f"{self._origin}{path}"
+            if candidate == self.base_url:
+                continue
+            alt = await self._client.get(candidate, params=params)
+            if alt.status_code not in self._PATH_MISSING:
+                self.base_url = candidate
+                self._path_resolved = True
+                return alt
+        # No path answered: hand back the first response so the caller's
+        # raise_for_status() reports a real error instead of a silent success.
+        return resp
 
     async def _call(self, mode: str, extra_params: dict | None = None) -> dict:
         """Make a SABnzbd API call."""
@@ -29,7 +66,7 @@ class SABnzbdClient(DownloadClientBase):
         }
         if extra_params:
             params.update(extra_params)
-        resp = await self._client.get(self.base_url, params=params)
+        resp = await self._get_api(params)
         resp.raise_for_status()
         data = resp.json()
         if data.get("error"):
@@ -172,15 +209,27 @@ class SABnzbdClient(DownloadClientBase):
 
         size = data.get("bytes", 0)
 
+        # SABnzbd's "storage" is the job's own folder (…/complete/<job>),
+        # while the import pipeline expects qBittorrent's shape:
+        # save_path = the parent folder, name = the item inside it. Split
+        # storage that way, so save_path / name points at the real folder
+        # (and its real name, which SABnzbd may have suffixed, e.g. ".1").
+        name = data.get("name", "")
+        save_path = data.get("storage")
+        if save_path:
+            storage = PurePosixPath(save_path.rstrip("/"))
+            save_path = str(storage.parent)
+            name = storage.name or name
+
         return DownloadStatus(
             download_id=data.get("nzo_id", ""),
-            name=data.get("name", ""),
+            name=name,
             status=status,
             progress=1.0 if status == "completed" else 0.0,
             size=size,
             speed=0,
             eta=0,
-            save_path=data.get("storage"),
+            save_path=save_path,
         )
 
     @staticmethod
