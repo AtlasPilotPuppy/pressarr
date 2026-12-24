@@ -150,7 +150,7 @@ def extract_archive(archive_path: Path, dest_dir: Path) -> tuple[bool, str | Non
     """
     kind = _detect_archive(archive_path)
     if kind is None:
-        return False, f"Format non reconnu : {archive_path.name}"
+        return False, f"Unrecognised format: {archive_path.name}"
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     try:

@@ -459,7 +459,7 @@ async def search_wanted_issues(
     if magazine is None:
         raise HTTPException(404, "Magazine not found")
     if not magazine.monitored:
-        raise HTTPException(400, "Magazine non monitored")
+        raise HTTPException(400, "Magazine is not monitored")
     if not getattr(magazine, "wanted_search_enabled", True):
         raise HTTPException(
             400, "Auto search is disabled for this magazine",
