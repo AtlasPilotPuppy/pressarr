@@ -54,8 +54,25 @@ def edition_of(release: str, magazine_title: str) -> tuple[int | None, str]:
     return ENGLISH, "English"
 
 
-def sibling_publication(release: str, magazine_title: str) -> str | None:
+def sibling_publication(
+    release: str, magazine_title: str, frequency: str | None = None
+) -> str | None:
     """The word showing the release is a sister title, if any."""
+    # A newspaper's "<title> Magazine" is its supplement, not the daily.
+    words = re.findall(r"\w+", magazine_title)
+    if words[:1] and words[0].lower() == "the":
+        words = words[1:]
+    if (
+        (frequency or "").strip().lower() in ("daily", "quotidien")
+        and words
+        and "magazine" not in magazine_title.lower()
+        and re.search(
+            r"\b" + r"[\W_]+".join(map(re.escape, words)) + r"[\W_]+magazine(?![A-Za-z])",
+            release,
+            re.IGNORECASE,
+        )
+    ):
+        return "magazine"
     text = _strip_magazine_title(release, magazine_title)
     if re.search(r"\btravell?er\b", magazine_title, re.IGNORECASE):
         text = re.sub(r"\btravell?er\b", " ", text, flags=re.IGNORECASE)

@@ -303,6 +303,8 @@ class Config:
         # "en": prefer USA then UK releases and skip other languages, for
         # magazines with no language of their own.
         self.wanted_search_edition_language: str = ""
+        # Rank an acceptable Usenet release above a higher-scoring torrent.
+        self.wanted_search_prefer_usenet: bool = False
         # Cadence du scheduler wanted_search_sync (minutes entre 2
         # cycles). Défaut 4h : sur beaucoup d'issues wanted, un
         # intervalle court réquisitionne les indexeurs + Ollama trop
@@ -523,6 +525,9 @@ class Config:
         self.wanted_search_edition_language = wsearch.get(
             "edition_language", self.wanted_search_edition_language
         )
+        self.wanted_search_prefer_usenet = wsearch.get(
+            "prefer_usenet", self.wanted_search_prefer_usenet
+        )
         self.wanted_search_min_python_score = wsearch.get(
             "min_python_score", self.wanted_search_min_python_score
         )
@@ -692,6 +697,7 @@ class Config:
                 "min_title_match": self.wanted_search_min_title_match,
                 "min_python_score": self.wanted_search_min_python_score,
                 "edition_language": self.wanted_search_edition_language,
+                "prefer_usenet": self.wanted_search_prefer_usenet,
                 "interval_minutes": self.wanted_search_interval_minutes,
                 "cooldown_hours": self.wanted_search_cooldown_hours,
                 "max_per_cycle": self.wanted_search_max_per_cycle,

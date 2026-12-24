@@ -39,6 +39,14 @@ def test_sister_publications():
                                "National Geographic Traveller") is None
 
 
+def test_a_newspapers_magazine_is_another_publication():
+    wsj = "The Wall Street Journal"
+    supplement = "The.Wall.Street.Journal.Magazine.December.2026"
+    assert sibling_publication(supplement, wsj, "daily") == "magazine"
+    assert sibling_publication("Wall Street Journal - 23 December 2026", wsj, "daily") is None
+    assert sibling_publication("Wired Magazine - December 2026", "Wired", "monthly") is None
+
+
 @pytest.mark.parametrize("name", [
     "National Geographic UK - 01.2027.pdf",
     "National.Geographic.UK.01.2027",
@@ -70,9 +78,11 @@ def test_winner_order():
     weak_usenet = _cand(USA, "usenet", 20)
     ordered = sorted(
         [uk_usenet, weak_usenet, us_torrent, us_usenet],
-        key=lambda c: _winner_key(c, 55.0),
+        key=lambda c: _winner_key(c, 55.0, prefer_usenet=True),
     )
     assert ordered == [us_usenet, us_torrent, weak_usenet, uk_usenet]
+    by_score = sorted([us_usenet, us_torrent], key=lambda c: _winner_key(c, 55.0))
+    assert by_score == [us_torrent, us_usenet]
 
 
 @pytest.mark.asyncio

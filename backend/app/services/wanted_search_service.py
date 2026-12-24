@@ -53,6 +53,8 @@ from app.models.magazine import Magazine
 from app.parser.magazine_parser import MONTH_NAMES, parse_magazine_filename
 from app.services.ai_rescue_service import MAX_RELEASES, issue_name, match_releases
 from app.services.edition import ENGLISH, edition_of, sibling_publication
+from app.services.language_check import wanted_language
+from app.services.title_match import exact_title_match
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +106,8 @@ class ScoredCandidate:
     edition_rank: int | None = None
 
     python_score: float = 0.0
+    # The wanted issue of exactly this magazine: title and date both agree.
+    exact_match: bool = False
 
     rules_verdict: str = "neutral"
     rules_reason: str | None = None
@@ -524,6 +528,10 @@ _COARSE_FREQUENCIES = {
     "semiannual", "annual", "yearly", "mensuel", "bimestriel",
     "trimestriel", "semestriel", "annuel",
 }
+# Release names spell the language out; magazines store a two-letter code.
+_LANGUAGE_NAMES = {
+    "en": "english", "fr": "french", "de": "german", "es": "spanish", "it": "italian",
+}
 _RE_MONTH_WORD = re.compile(r"[a-zà-ÿ]+", re.IGNORECASE)
 _RE_MONTH_NUM_RANGE = re.compile(r"(?<!\d)(\d{1,2})\s*[-_./]\s*(\d{1,2})(?=[\s._-]+(?:19|20)\d{2}|[._-]?(?:19|20)\d{2})")
 
@@ -654,10 +662,44 @@ def _candidate_matches_issue(
     return False
 
 
-def _contradicts_issue(cand: "ScoredCandidate", issue: Issue) -> bool:
-    """A release naming another year, month or number is never rescued."""
+def _is_exact_issue(cand: "ScoredCandidate", issue: Issue, coarse: bool) -> bool:
+    """Same number, or same date to the precision the magazine is published at."""
+    if issue.year and cand.parsed_year and cand.parsed_year != issue.year:
+        return False
+    if issue.number is not None and cand.parsed_number is not None:
+        return cand.parsed_number == issue.number
+    if not (issue.year and issue.month and cand.parsed_year == issue.year):
+        return False
+    if coarse:
+        return issue.month == cand.parsed_month or issue.month in cand.parsed_months
+    return bool(issue.day) and (cand.parsed_month, cand.parsed_day) == (issue.month, issue.day)
+
+
+def _exact_match(
+    cand: "ScoredCandidate", magazine: Magazine, issue: Issue, language: str
+) -> bool:
+    """The wanted issue of exactly this magazine, in an acceptable language."""
+    if (cand.protocol or "").lower() == "torrent" and cand.seeders == 0:
+        return False
+    if language and cand.language not in (
+        None, "unknown", "multi", _LANGUAGE_NAMES.get(language),
+    ):
+        return False
+    return _is_exact_issue(
+        cand, issue, _is_coarse_frequency(magazine.frequency)
+    ) and exact_title_match(
+        cand.parsed_title, cand.title, magazine.title, magazine.search_terms
+    )
+
+
+def _contradicts_issue(
+    cand: "ScoredCandidate", issue: Issue, coarse: bool = False
+) -> bool:
+    """A release naming another date or number is never rescued."""
     if issue.number is not None and cand.parsed_number is not None:
         return cand.parsed_number != issue.number
+    if not coarse and issue.day and cand.parsed_day and cand.parsed_day != issue.day:
+        return True
     years = set(re.findall(r"(?<!\d)20\d{2}(?!\d)", cand.title))
     if issue.year and years and str(issue.year) not in years:
         return True
@@ -677,7 +719,8 @@ async def _ai_rescue(
     dropped: list["ScoredCandidate"], magazine: Magazine, issue: Issue, config
 ) -> list["ScoredCandidate"]:
     """Return the date-filter rejects the model recognises as this issue."""
-    pool = [c for c in dropped if not _contradicts_issue(c, issue)]
+    coarse = _is_coarse_frequency(magazine.frequency)
+    pool = [c for c in dropped if not _contradicts_issue(c, issue, coarse)]
     pool.sort(key=lambda c: c.python_score, reverse=True)
     pool = pool[:MAX_RELEASES]
     if not pool:
@@ -735,13 +778,15 @@ def _composite_score(
     return python_score
 
 
-def _winner_key(c: "ScoredCandidate", min_score: float) -> tuple:
-    """Preferred edition, then a date-parsed match, a plausible one, Usenet, score."""
+def _winner_key(
+    c: "ScoredCandidate", min_score: float, prefer_usenet: bool = False
+) -> tuple:
+    """Preferred edition, then a date-parsed match, a plausible one, (Usenet), score."""
     return (
         c.edition_rank if c.edition_rank is not None else ENGLISH,
         c.ai_rescued,
         c.final_score < min_score,
-        (c.protocol or "").lower() != "usenet",
+        prefer_usenet and (c.protocol or "").lower() != "usenet",
         -c.final_score,
     )
 
@@ -931,7 +976,7 @@ async def run_wanted_search(
         )
         if english_only:
             rank, label = edition_of(raw.title, magazine.title)
-            sibling = sibling_publication(raw.title, magazine.title)
+            sibling = sibling_publication(raw.title, magazine.title, magazine.frequency)
             cand.edition_rank = rank
         if excluded:
             cand.dropped_reason = f"rule: {reason}"
@@ -987,6 +1032,14 @@ async def run_wanted_search(
             detail = " ".join(bits) or "aucune date parsée"
             c.dropped_reason = f"date mismatch ({detail} ≠ cible {_issue_label(issue)})"
     total_after_date_match = len(date_matched)
+
+    # Quality tags are worth up to 30 points and newspapers never carry them,
+    # so the right issue could not reach the grab threshold on its own.
+    language = wanted_language(magazine, config)
+    for c in date_matched:
+        if _exact_match(c, magazine, issue, language):
+            c.exact_match = True
+            c.python_score = 80.0 + 0.2 * c.python_score
     # Choix crucial : si aucun candidat ne matche la date/numéro cible,
     # on NE FALLBACK PAS sur `surviving` (tous les candidats bruts).
     # Le fallback pouvait laisser passer des off-topic complets comme
@@ -1067,7 +1120,8 @@ async def run_wanted_search(
                 ai_used = True
                 ranker_pool = ranker_pool + rescued
     min_score = float(getattr(config, "wanted_search_min_python_score", 55.0))
-    ranker_pool.sort(key=lambda c: _winner_key(c, min_score))
+    prefer_usenet = bool(getattr(config, "wanted_search_prefer_usenet", False))
+    ranker_pool.sort(key=lambda c: _winner_key(c, min_score, prefer_usenet))
     winner = ranker_pool[0] if ranker_pool else None
     if winner is not None:
         winner.is_winner = True
@@ -1305,7 +1359,10 @@ async def run_wanted_search(
         # Cap : 25 candidats persistés max (les autres sont dans le
         # ScoredCandidate returned mais pas en DB — history event pas fait
         # pour stocker 500 rows).
-        cand_slice = candidates[:25]
+        cand_slice = sorted(
+            candidates,
+            key=lambda c: (not c.is_winner, c.dropped_reason is not None),
+        )[:25]
         await create_event(
             db,
             event_type="searched",
@@ -1370,6 +1427,7 @@ async def run_wanted_search(
                         "size": c.size,
                         "seeders": c.seeders,
                         "python_score": round(c.python_score, 1),
+                        "exact_match": c.exact_match,
                         "rules_verdict": c.rules_verdict,
                         "rules_reason": c.rules_reason,
                         "is_blocklisted": c.is_blocklisted,
