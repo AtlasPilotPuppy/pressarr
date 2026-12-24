@@ -226,6 +226,7 @@ def _render_template(template: str, ctx: dict[str, Any]) -> str | None:
 
 def _build_queries(
     magazine: Magazine, issue: Issue, templates: list[str],
+    english_only: bool = False,
 ) -> list[str]:
     """Rend tous les templates fournis + dedupe case-insensitive.
 
@@ -250,6 +251,12 @@ def _build_queries(
         )
 
     ctx = _build_query_context(magazine, issue)
+    # Templates that reference a None value are skipped: a monthly issue has no
+    # real day, and French month names find nothing for an English edition.
+    if _is_coarse_frequency(magazine.frequency):
+        ctx["day"] = ctx["day_pad"] = None
+    if english_only:
+        ctx["month_fr"] = None
     seen: set[str] = set()
     out: list[str] = []
 
@@ -300,6 +307,10 @@ def _issue_label(issue: Issue) -> str:
     return " ".join(parts) or f"id{issue.id}"
 
 
+# Prowlarr rate-limits each indexer, so more than a few at once only queues there.
+_PARALLEL_QUERIES = 3
+
+
 async def _fetch_from_prowlarr(
     db: AsyncSession,
     queries: list[str],
@@ -339,24 +350,36 @@ async def _fetch_from_prowlarr(
             ] or [7000, 7010, 7020]
             overrides = parse_indexer_overrides(indexer.indexer_overrides)
             search_groups = get_search_groups(overrides, global_cats)
-            for query in queries:
-                for cats, indexer_ids in search_groups:
-                    res = await client.search(
+            limit = asyncio.Semaphore(_PARALLEL_QUERIES)
+
+            async def _one(query, cats, indexer_ids):
+                async with limit:
+                    return query, await client.search(
                         query, categories=cats, indexer_ids=indexer_ids
                     )
-                    for r in res:
-                        gid = getattr(r, "guid", None) or f"{indexer.name}:{r.title}"
-                        existing = by_guid.get(gid)
-                        if existing is None:
-                            setattr(r, "_pressarr_indexer", indexer.name)
-                            setattr(r, "_pressarr_matched_queries", [query])
-                            by_guid[gid] = r
-                        else:
-                            # Ajoute la query au tracker sans dupliquer
-                            mq = getattr(existing, "_pressarr_matched_queries", [])
-                            if query not in mq:
-                                mq.append(query)
-                                setattr(existing, "_pressarr_matched_queries", mq)
+
+            answers = await asyncio.gather(*(
+                _one(query, cats, indexer_ids)
+                for query in queries
+                for cats, indexer_ids in search_groups
+            ), return_exceptions=True)
+            failed = [a for a in answers if isinstance(a, BaseException)]
+            for query, res in (a for a in answers if not isinstance(a, BaseException)):
+                for r in res:
+                    gid = getattr(r, "guid", None) or f"{indexer.name}:{r.title}"
+                    existing = by_guid.get(gid)
+                    if existing is None:
+                        setattr(r, "_pressarr_indexer", indexer.name)
+                        setattr(r, "_pressarr_matched_queries", [query])
+                        by_guid[gid] = r
+                    else:
+                        # Ajoute la query au tracker sans dupliquer
+                        mq = getattr(existing, "_pressarr_matched_queries", [])
+                        if query not in mq:
+                            mq.append(query)
+                            setattr(existing, "_pressarr_matched_queries", mq)
+            if failed:
+                raise failed[0]
         except Exception as exc:
             err = f"{type(exc).__name__}: {exc}"
             logger.warning(
@@ -778,7 +801,11 @@ async def run_wanted_search(
         "{title} N{number}",
         "{title} {year} {month_pad} {day_pad}",
     ]
-    queries = _build_queries(magazine, issue, templates)
+    english_only = (
+        getattr(magazine, "language", None)
+        or getattr(config, "wanted_search_edition_language", "")
+    ) == "en"
+    queries = _build_queries(magazine, issue, templates, english_only)
     # Field `query` du result reste single-line pour compat/history ancien
     # affichage — on prend la première (celle qui match le plus de
     # placeholders). La liste complète est exposée via `queries_used`.
@@ -856,11 +883,6 @@ async def run_wanted_search(
     # 3. Parse + Python score + rules + blocklist
     await _step("score", "Scoring", f"{len(raw_results)} résultats bruts")
     from app.services.search_service import _resolve_language
-
-    english_only = (
-        getattr(magazine, "language", None)
-        or getattr(config, "wanted_search_edition_language", "")
-    ) == "en"
 
     candidates: list[ScoredCandidate] = []
     for raw in raw_results:
