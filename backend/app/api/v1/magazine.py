@@ -462,7 +462,7 @@ async def search_wanted_issues(
         raise HTTPException(400, "Magazine non monitored")
     if not getattr(magazine, "wanted_search_enabled", True):
         raise HTTPException(
-            400, "Recherche auto désactivée sur ce magazine",
+            400, "Auto search is disabled for this magazine",
         )
     stmt = (
         select(Issue.id)
@@ -480,8 +480,8 @@ async def search_wanted_issues(
         "magazine_id": magazine_id,
         "queued": len(issue_ids),
         "message": (
-            f"{len(issue_ids)} issue(s) wanted mise(s) en file — "
-            "voir /activity pour le déroulé"
+            f"{len(issue_ids)} wanted issue(s) queued — "
+            "see /activity for progress"
         ),
     }
 
@@ -942,7 +942,7 @@ async def grab_release(
         try:
             await _asvc.mark_done(
                 _sc_activity,
-                hint=f"Crawljob écrit ({crawljob_path.name}) — JDownloader va prendre le relais",
+                hint=f"Crawljob written ({crawljob_path.name}) — JDownloader will take over",
             )
         except Exception:
             pass
